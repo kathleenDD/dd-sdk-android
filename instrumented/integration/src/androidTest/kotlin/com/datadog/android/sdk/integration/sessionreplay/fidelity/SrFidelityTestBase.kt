@@ -32,8 +32,9 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Takes a screenshot of the screen under test, renders the wireframes Session Replay recorded for it,
- * and reports how close the two are, down to the views that are off. Reports land in the app's
+ * Takes a screenshot of the screen under test, renders the wireframes Session Replay recorded for it
+ * (the latest full snapshot with the mutations that followed), and reports how close the two are,
+ * down to the views that are off. Reports land in the app's
  * external files directory: `adb pull /sdcard/Android/data/<package>/files/sr-fidelity`.
  *
  * The screen is captured twice, [STABILITY_GAP_MS] apart. Blocks that changed in between (blinking
@@ -41,7 +42,12 @@ import java.io.FileOutputStream
  */
 internal abstract class SrFidelityTestBase<R : Activity> : BaseSessionReplayTest<R>() {
 
-    private class FullSnapshot(val wireframes: List<JsonObject>, val incrementalRecordCount: Int)
+    private class ReplayedScreen(
+        val wireframes: List<JsonObject>,
+        val mutationCount: Int,
+        val otherIncrementalRecordCount: Int,
+        val problems: List<String>
+    )
 
     private val previousAnimationScales = mutableMapOf<String, String>()
 
@@ -64,17 +70,47 @@ internal abstract class SrFidelityTestBase<R : Activity> : BaseSessionReplayTest
         }
     }
 
+    /**
+     * Lets Session Replay record the screen, then runs [change] on the main thread and waits until
+     * Session Replay has recorded it as mutations. Session Replay turns any snapshot taken more than
+     * 3 seconds after the previous full one into a full snapshot again, so a redraw is requested
+     * first: it takes that full snapshot, and the change that follows closely is a mutation.
+     *
+     * Fails if no mutation is recorded within [INITIAL_WAIT_MS], whether the change was never
+     * captured or was recorded as a full snapshot instead.
+     */
+    protected fun changeScreen(change: () -> Unit) {
+        awaitInitialSnapshot()
+        awaitQuiescence()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync { rule.activity.window.decorView.invalidate() }
+        Espresso.onView(ViewMatchers.isRoot()).perform(waitFor(FULL_SNAPSHOT_GAP_MS))
+        instrumentation.runOnMainSync(change)
+        try {
+            ConditionWatcher(pollingIntervalMs = RECORD_POLL_MS) {
+                (replayedScreen()?.mutationCount ?: 0) > 0
+            }.doWait(timeoutMs = INITIAL_WAIT_MS)
+        } catch (@Suppress("SwallowedException") _: ConditionWatcher.TimeoutException) {
+            throw AssertionError(
+                "Session Replay recorded no mutation within $INITIAL_WAIT_MS ms of the screen changing"
+            )
+        }
+    }
+
+    /**
+     * Compares the screen as it is now with the wireframes Session Replay recorded for it: the latest
+     * full snapshot, with the mutations that followed it applied.
+     *
+     * @return the wireframes that were compared
+     */
     @Suppress("LongMethod")
-    protected fun assessFidelity(screenName: String) {
+    protected fun assessFidelity(screenName: String): List<JsonObject> {
         // Given
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val density = rule.activity.resources.displayMetrics.density
-        var snapshot: FullSnapshot? = null
-        ConditionWatcher {
-            snapshot = latestFullSnapshot()
-            snapshot != null
-        }.doWait(timeoutMs = INITIAL_WAIT_MS)
-        val fullSnapshot = checkNotNull(snapshot) { "Expected a full snapshot record" }
+        awaitInitialSnapshot()
+        awaitQuiescence()
+        val fullSnapshot = checkNotNull(replayedScreen()) { "Expected a full snapshot record" }
         val resources = awaitResources(fullSnapshot)
         val comparator = FidelityComparator(blockSizePx = (BLOCK_SIZE_DP * density).toInt())
 
@@ -109,10 +145,18 @@ internal abstract class SrFidelityTestBase<R : Activity> : BaseSessionReplayTest
         // Then
         writeReport(screenName, fullSnapshot, rendered.unresolvedImageCount, region, density, result, viewReports)
         assertThat(fullSnapshot.wireframes).isNotEmpty
+        assertThat(fullSnapshot.problems).isEmpty()
         assertThat(region.isEmpty).isFalse()
+        return fullSnapshot.wireframes
     }
 
     // region Internal
+
+    private fun awaitInitialSnapshot() {
+        ConditionWatcher {
+            replayedScreen() != null
+        }.doWait(timeoutMs = INITIAL_WAIT_MS)
+    }
 
     private fun takeScreenshot(): Bitmap {
         return checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()) {
@@ -125,26 +169,44 @@ internal abstract class SrFidelityTestBase<R : Activity> : BaseSessionReplayTest
         return ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }.trim()
     }
 
-    private fun latestFullSnapshot(): FullSnapshot? {
+    private fun replayedScreen(): ReplayedScreen? {
         val records = extractRecordsFromRequests(rule.getRequests(RuntimeConfig.sessionReplayEndpointUrl))
-        val latestFullSnapshot = records
-            .filter { it.get("type")?.asString == RECORD_TYPE_FULL_SNAPSHOT.toString() }
-            .maxByOrNull { it.get("timestamp").asLong }
-            ?: return null
-        val wireframes = latestFullSnapshot.getAsJsonObject("data")
-            .getAsJsonArray("wireframes")
-            .map { it.asJsonObject }
-        return FullSnapshot(
-            wireframes = wireframes,
-            incrementalRecordCount = records.count {
-                it.get("type")?.asString == RECORD_TYPE_INCREMENTAL_SNAPSHOT.toString()
-            }
+            .sortedBy { it.get("timestamp").asLong }
+        val fullSnapshotIndex = records.indexOfLast {
+            it.get("type")?.asString == RECORD_TYPE_FULL_SNAPSHOT.toString()
+        }
+        if (fullSnapshotIndex < 0) {
+            return null
+        }
+        val replay = WireframeReplay(
+            records[fullSnapshotIndex].getAsJsonObject("data").getAsJsonArray("wireframes").map { it.asJsonObject }
         )
+        val incrementalRecords = records.drop(fullSnapshotIndex + 1).filter {
+            it.get("type")?.asString == RECORD_TYPE_INCREMENTAL_SNAPSHOT.toString()
+        }
+        val (mutations, others) = incrementalRecords.partition {
+            it.getAsJsonObject("data").get("source")?.asInt == MUTATION_SOURCE
+        }
+        mutations.forEach { replay.applyMutation(it.getAsJsonObject("data")) }
+        return ReplayedScreen(replay.current, replay.mutationCount, others.size, replay.problems)
+    }
+
+    // Records reach the mock server in batches, so the screen is only settled once no request has
+    // arrived for a while.
+    private fun awaitQuiescence() {
+        var lastRequestCount = -1
+        var unchangedPolls = 0
+        ConditionWatcher(pollingIntervalMs = QUIESCENCE_POLL_MS) {
+            val requestCount = rule.getRequests(RuntimeConfig.sessionReplayEndpointUrl).size
+            unchangedPolls = if (requestCount == lastRequestCount) unchangedPolls + 1 else 0
+            lastRequestCount = requestCount
+            unchangedPolls >= QUIESCENCE_POLLS
+        }.doWait(timeoutMs = INITIAL_WAIT_MS)
     }
 
     // Resources are uploaded separately from the segments, so they may land after the snapshot.
     // A resource that never arrives is reported as unresolved rather than failing the test.
-    private fun awaitResources(snapshot: FullSnapshot): Map<String, ByteArray> {
+    private fun awaitResources(snapshot: ReplayedScreen): Map<String, ByteArray> {
         val expectedIds = snapshot.wireframes.mapNotNull { it.get("resourceId")?.asString }.toSet()
         var resources = emptyMap<String, ByteArray>()
         try {
@@ -183,7 +245,7 @@ internal abstract class SrFidelityTestBase<R : Activity> : BaseSessionReplayTest
     @Suppress("LongParameterList", "LongMethod")
     private fun writeReport(
         screenName: String,
-        snapshot: FullSnapshot,
+        snapshot: ReplayedScreen,
         unresolvedImageCount: Int,
         region: Rect,
         density: Float,
@@ -210,7 +272,9 @@ internal abstract class SrFidelityTestBase<R : Activity> : BaseSessionReplayTest
             add("region", rectToJson(region, 1f))
             add("wireframes", wireframeTypes)
             addProperty("unresolvedImages", unresolvedImageCount)
-            addProperty("incrementalRecordsIgnored", snapshot.incrementalRecordCount)
+            addProperty("mutationsApplied", snapshot.mutationCount)
+            addProperty("otherIncrementalRecordsIgnored", snapshot.otherIncrementalRecordCount)
+            add("replayProblems", JsonArray().apply { snapshot.problems.forEach(::add) })
             addProperty("mismatchedBlockRatio", result.mismatchedBlockRatio)
             addProperty("meanDeltaE", result.meanDeltaE)
             addProperty("ssim", result.ssim)
@@ -275,6 +339,11 @@ internal abstract class SrFidelityTestBase<R : Activity> : BaseSessionReplayTest
         private const val RESOURCE_WAIT_MS = 10_000L
 
         // just over one caret blink phase (500 ms), so a blinking caret differs between the two screenshots
+        private const val MUTATION_SOURCE = 0
+        private const val RECORD_POLL_MS = 250L
+        private const val FULL_SNAPSHOT_GAP_MS = 700L
+        private const val QUIESCENCE_POLL_MS = 100L
+        private const val QUIESCENCE_POLLS = 20
         private const val STABILITY_GAP_MS = 520L
         private const val BACKGROUND_AREA_RATIO = 0.9
         private const val MAX_REPORTED_VIEWS = 10

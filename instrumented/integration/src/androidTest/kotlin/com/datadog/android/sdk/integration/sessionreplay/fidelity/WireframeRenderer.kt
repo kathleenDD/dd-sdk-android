@@ -54,6 +54,10 @@ internal class WireframeRenderer(
     // region Internal
 
     private fun drawWireframe(canvas: Canvas, wireframe: JsonObject) {
+        // webview and embedded content wireframes are hidden with an update rather than removed
+        if (wireframe.get("isVisible")?.asBoolean == false) {
+            return
+        }
         val bounds = wireframe.bounds()
         val visibleBounds = wireframe.visibleBounds(bounds)
         if (visibleBounds.isEmpty) {
@@ -145,7 +149,8 @@ internal class WireframeRenderer(
         }
         val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, contentWidth)
             .setAlignment(layoutAlignment)
-            .setIncludePad(false)
+            // TextView includes the font's top and bottom padding unless told otherwise, and wireframes cannot say so
+            .setIncludePad(true)
             .build()
 
         val availableHeight = bounds.height() - paddingTop - paddingBottom
