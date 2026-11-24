@@ -1476,7 +1476,7 @@ internal class SemanticsUtilsTest {
     }
 
     @Test
-    fun `M return local bitmap W resolveSemanticsPainter { local image }`() {
+    fun `M return the bitmap without copying W resolveSemanticsPainter { local image }`(forge: Forge) {
         // Given
         val mockVectorPainter = mock<VectorPainter>()
         val mockBitmap = mock<Bitmap>()
@@ -1486,6 +1486,12 @@ internal class SemanticsUtilsTest {
         whenever(mockReflectionUtils.getBitmapInVectorPainter(mockVectorPainter)) doReturn mockBitmap
         whenever(mockReflectionUtils.getContentScale(mockSemanticsNode)) doReturn fakeContentScale
         whenever(mockReflectionUtils.getAlignment(mockSemanticsNode)) doReturn fakeAlignment
+        whenever(mockBitmap.config) doReturn forge.anElementFrom(
+            Bitmap.Config.ARGB_8888,
+            Bitmap.Config.RGB_565,
+            Bitmap.Config.ALPHA_8,
+            Bitmap.Config.HARDWARE
+        )
 
         // When
         val result = testedSemanticsUtils.resolveSemanticsPainter(mockSemanticsNode, mockInternalLogger)
@@ -1523,61 +1529,6 @@ internal class SemanticsUtilsTest {
             BitmapInfo(
                 bitmap = mockBitmap,
                 isContextualImage = true,
-                contentScale = fakeContentScale,
-                alignment = fakeAlignment
-            )
-        )
-        verify(mockBitmap, never()).copy(any(), any())
-    }
-
-    @Test
-    fun `M return raw ALPHA_8 bitmap with contentScale W resolveSemanticsPainter { ALPHA_8 bitmap }`() {
-        // Given
-        val mockVectorPainter = mock<VectorPainter>()
-        val mockBitmap = mock<Bitmap>()
-        val fakeContentScale = ContentScale.Inside
-        val fakeAlignment = Alignment.CenterStart
-        whenever(mockReflectionUtils.getLocalImagePainter(mockSemanticsNode)) doReturn mockVectorPainter
-        whenever(mockReflectionUtils.getBitmapInVectorPainter(mockVectorPainter)) doReturn mockBitmap
-        whenever(mockReflectionUtils.getContentScale(mockSemanticsNode)) doReturn fakeContentScale
-        whenever(mockReflectionUtils.getAlignment(mockSemanticsNode)) doReturn fakeAlignment
-        whenever(mockBitmap.config) doReturn Bitmap.Config.ALPHA_8
-
-        // When
-        val result = testedSemanticsUtils.resolveSemanticsPainter(mockSemanticsNode, mockInternalLogger)
-
-        // Then
-        assertThat(result).isEqualTo(
-            BitmapInfo(
-                bitmap = mockBitmap,
-                isContextualImage = false,
-                contentScale = fakeContentScale,
-                alignment = fakeAlignment
-            )
-        )
-    }
-
-    @Test
-    fun `M return the bitmap without copying W resolveSemanticsPainter { HARDWARE bitmap }`() {
-        // Given
-        val mockVectorPainter = mock<VectorPainter>()
-        val mockBitmap = mock<Bitmap>()
-        val fakeContentScale = ContentScale.Fit
-        val fakeAlignment = Alignment.Center
-        whenever(mockReflectionUtils.getLocalImagePainter(mockSemanticsNode)) doReturn mockVectorPainter
-        whenever(mockReflectionUtils.getBitmapInVectorPainter(mockVectorPainter)) doReturn mockBitmap
-        whenever(mockReflectionUtils.getContentScale(mockSemanticsNode)) doReturn fakeContentScale
-        whenever(mockReflectionUtils.getAlignment(mockSemanticsNode)) doReturn fakeAlignment
-        whenever(mockBitmap.config) doReturn Bitmap.Config.HARDWARE
-
-        // When
-        val result = testedSemanticsUtils.resolveSemanticsPainter(mockSemanticsNode, mockInternalLogger)
-
-        // Then
-        assertThat(result).isEqualTo(
-            BitmapInfo(
-                bitmap = mockBitmap,
-                isContextualImage = false,
                 contentScale = fakeContentScale,
                 alignment = fakeAlignment
             )
